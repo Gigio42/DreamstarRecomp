@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "../hle.h"
+#include "../kernel.h"
 #include "../nvn/nvn.h"
 #include "../nvn/renderer.h"
 #include "../settings.h"
@@ -31,6 +32,7 @@ static _Atomic int32_t key_lx, key_ly, key_rx, key_ry, pad_lx, pad_ly, pad_rx, p
 static uint8_t keys_down[SDL_SCANCODE_COUNT];
 static SDL_Gamepad *pad;
 static _Atomic int64_t sampling;
+extern bool game_is_kirby(void);  // runtime/game_addresses.c
 static bool host_test;  // scripted runs must not vibrate the user's controller
 
 // Guest IPC threads publish values; only the UI thread touches SDL's pad.
@@ -244,12 +246,77 @@ static void note_press(uint64_t down, uint64_t up) {
     }
 }
 
+// Players 2-4 (Kirby's local multiplayer; Zelda reads one controller). Player 1 stays `pad` + the keyboard, with
+// everything above; the others are a controller each, through the same bindings. UI thread: g and the reads; game
+// thread: the published values (fill_other).
+enum { NPLAYERS = 4 };
+typedef struct {
+    SDL_Gamepad *g;
+    _Atomic bool connected;
+    _Atomic uint64_t buttons, unseen, tapped;  // (unseen / tapped: as press_unseen / tap_buttons)
+    _Atomic int32_t lx, ly, rx, ry;
+    uint64_t tap, tap_frame;                   // game thread
+} OtherPlayer;
+static OtherPlayer others[NPLAYERS];  // by npad id; [0] unused
+static bool p1_claimed;               // player 1's controller has pressed a button (until then it's only the first one listed)
+static KEvent *style_event[NPLAYERS];  // under g_klock
+RT_ON_RESET(input_players_reset) { memset(style_event, 0, sizeof style_event); }
+
+static int other_of(SDL_JoystickID id) {
+    for (int i = 1; i < NPLAYERS; i++)
+        if (others[i].g && SDL_GetGamepadID(others[i].g) == id) return i;
+    return 0;
+}
+static void style_changed(int player) {  // the game reads GetNpadStyleSet again
+    pthread_mutex_lock(&g_klock);
+    if (style_event[player]) kernel_signal(style_event[player]);
+    pthread_mutex_unlock(&g_klock);
+}
+static void recompute_other(OtherPlayer *o) {
+    uint32_t host = 0;
+    for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++)
+        if (SDL_GetGamepadButton(o->g, (SDL_GamepadButton)i)) host |= 1u << i;
+    if (SDL_GetGamepadAxis(o->g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) host |= 1u << PADB_LTRIGGER;
+    if (SDL_GetGamepadAxis(o->g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) host |= 1u << PADB_RTRIGGER;
+    uint64_t b = 0;
+    for (int i = 0; i < BIND_PAD_COUNT; i++)
+        if ((unsigned)bind_pad_host(i) < PADB_HOST_COUNT && (host >> bind_pad_host(i) & 1)) b |= 1ull << i;
+    o->buttons = b;
+    o->lx = SDL_GetGamepadAxis(o->g, SDL_GAMEPAD_AXIS_LEFTX);
+    o->ly = -SDL_GetGamepadAxis(o->g, SDL_GAMEPAD_AXIS_LEFTY);
+    o->rx = SDL_GetGamepadAxis(o->g, SDL_GAMEPAD_AXIS_RIGHTX);
+    o->ry = -SDL_GetGamepadAxis(o->g, SDL_GAMEPAD_AXIS_RIGHTY);
+}
+static void other_press(OtherPlayer *o, uint64_t down, uint64_t up) {  // (note_press, for that player)
+    o->unseen |= down;
+    o->tapped |= atomic_fetch_and(&o->unseen, ~up) & up;
+}
+static void other_join(int player, SDL_Gamepad *g) {
+    OtherPlayer *o = &others[player];
+    o->g = g, o->unseen = 0, o->tapped = 0;
+    recompute_other(o);
+    o->connected = true;
+    SDL_SetGamepadPlayerIndex(g, player);
+    LOG("[input] player %d: %s\n", player + 1, SDL_GetGamepadName(g));
+    style_changed(player);
+}
+static void other_leave(int player) {
+    OtherPlayer *o = &others[player];
+    o->connected = false;
+    o->g = NULL;
+    o->buttons = 0, o->unseen = 0, o->tapped = 0;
+    o->lx = o->ly = o->rx = o->ry = 0;
+    LOG("[input] player %d: controller disconnected\n", player + 1);
+    style_changed(player);
+}
+
 // Forget held keys (the menu took focus); the gamepad's buttons too, and its sticks are read again (input_pad_poll):
 // the menu took its events, so what it held before the menu stayed held for the game
 static _Atomic bool pad_stale;
 void input_reset(void) {
     pad_stale = true;
     press_unseen = 0, tap_buttons = 0;
+    for (int i = 1; i < NPLAYERS; i++) others[i].unseen = 0, others[i].tapped = 0;
     rumble_clear();
     memset(keys_down, 0, sizeof keys_down);
     recompute_keyboard();
@@ -259,6 +326,8 @@ void input_pad_poll(void) {
     if (!atomic_exchange(&pad_stale, false)) return;
     recompute_pad();
     pad_buttons = 0;  // (a button still held from the menu - the B that closed it - isn't a press for the game)
+    for (int i = 1; i < NPLAYERS; i++)
+        if (others[i].g) recompute_other(&others[i]), others[i].buttons = 0;
 }
 
 volatile int g_debug_frame_request;  // F9: dump the next frame's passes (build/pass_*.png) + draw log
@@ -424,6 +493,23 @@ static void use_pad(SDL_JoystickID id, const char *why) {
     note_family();
     recompute_pad();
 }
+// A button pressed on controller `id`: whose is it? Zelda: the game's one controller is now that one. Kirby: the
+// first controller pressed is player 1, each further one joins as the next free player and keeps that place until it
+// disconnects. Joining takes a press, so a device that is listed but not held (a virtual pad, the empty port of an
+// adapter) is never a player.
+static void press_pad(SDL_JoystickID id) {
+    if (!game_is_kirby()) { use_pad(id, " (switched)"); return; }
+    if (other_of(id)) return;
+    SDL_Gamepad *g = SDL_GetGamepadFromID(id);
+    if (!g) return;
+    if (!p1_claimed || g == pad) {
+        use_pad(id, " (player 1)");
+        p1_claimed = true;
+        return;
+    }
+    for (int i = 1; i < NPLAYERS; i++)
+        if (!others[i].g) { other_join(i, g); return; }
+}
 #ifdef __ANDROID__
 // Android lists other input devices as gamepads too (a wireless keyboard / mouse receiver's media keys: "Logitech USB
 // Receiver Mouse"), and the first one listed was taken: a DualSense connected beside it wasn't read until pressed. A
@@ -441,6 +527,7 @@ static int pad_rank(SDL_JoystickID id) {
 #endif
 static void open_pad(SDL_JoystickID id) {
     if (!SDL_GetGamepadFromID(id)) SDL_OpenGamepad(id);
+    if (other_of(id)) return;  // (another player's: not player 1's when theirs disconnects)
 #ifdef __ANDROID__
     int r = pad_rank(id);
     LOG("[input] connected: %s (rank %d)\n", SDL_GetGamepadNameForID(id), r);
@@ -492,7 +579,14 @@ void input_handle_event(const SDL_Event *e) {
         break;
     case SDL_EVENT_GAMEPAD_REMOVED: {
         SDL_Gamepad *g = SDL_GetGamepadFromID(e->gdevice.which);
+        int other = other_of(e->gdevice.which);
+        if (other) {
+            other_leave(other);
+            SDL_CloseGamepad(g);
+            break;
+        }
         if (g && g == pad) {
+            p1_claimed = false;
             SDL_RumbleGamepad(pad, 0, 0, 0);
             pad = NULL;
             led_forget();  // (gone: it shows its own colour when it comes back)
@@ -515,7 +609,16 @@ void input_handle_event(const SDL_Event *e) {
         break;
     }
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN: case SDL_EVENT_GAMEPAD_BUTTON_UP:
-        if (e->gbutton.down && e->gbutton.which != TEST_DEVICE && !host_test) use_pad(e->gbutton.which, " (switched)");
+        if (e->gbutton.down && e->gbutton.which != TEST_DEVICE && !host_test) press_pad(e->gbutton.which);
+        {
+            int other = other_of(e->gbutton.which);
+            if (other) {
+                uint64_t b = pad_bits(e->gbutton.button);
+                other_press(&others[other], e->gbutton.down ? b : 0, e->gbutton.down ? 0 : b);
+                recompute_other(&others[other]);
+                break;
+            }
+        }
         if (pad && e->gbutton.which != TEST_DEVICE && e->gbutton.which != SDL_GetGamepadID(pad)) break;  // (another pad)
         if (e->gbutton.down && !host_test) touch_pad_used();  // (the touch controls hide)
         if (!host_test || e->gbutton.which == TEST_DEVICE) {  // (the press as the event has it, before reading the pad)
@@ -524,8 +627,10 @@ void input_handle_event(const SDL_Event *e) {
         }
         recompute_pad();
         break;
-    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
-        if (!host_test && abs(e->gaxis.value) > 24000 && pad_at_rest()
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+        int other = other_of(e->gaxis.which);
+        if (other) { recompute_other(&others[other]); break; }
+        if (!host_test && abs(e->gaxis.value) > 24000 && pad_at_rest() && !(p1_claimed && game_is_kirby())
 #ifdef __ANDROID__
             && (!pad || pad_rank(e->gaxis.which) >= pad_rank(SDL_GetGamepadID(pad)))  // (not to a lesser device's axis)
 #endif
@@ -547,6 +652,7 @@ void input_handle_event(const SDL_Event *e) {
         // the controller in use (a stick or trigger well off centre - not drift; a press: above): the touch controls hide
         if (abs(e->gaxis.value) > 12000) touch_pad_used();
         break;
+    }
     }
 }
 
@@ -839,6 +945,39 @@ uint64_t input_buttons_now(void) { return (menu_input_captured() ? 0 : key_butto
 
 static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
 
+// Kirby walks with the stick only: the d-pad (arrow keys) drives it too while the stick rests, and stays the d-pad for
+// the menus. `d`: the buttons held.
+static void kirby_dpad_walk(uint64_t d, int32_t *lx, int32_t *ly) {
+    if ((int64_t)*lx * *lx + (int64_t)*ly * *ly >= 8000ll * 8000) return;
+    int dx = (int)((d >> BTN_RIGHT) & 1) - (int)((d >> BTN_LEFT) & 1), dy = (int)((d >> BTN_UP) & 1) - (int)((d >> BTN_DOWN) & 1);
+    int32_t m = dx && dy ? 23170 : 32767;  // diagonals: same speed (32767 / sqrt 2)
+    if (dx || dy) *lx = dx * m, *ly = dy * m;
+}
+// stick directions also appear as buttons (bits 16-23)
+static uint64_t stick_bits(int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    return (uint64_t)(lx < -16000) << 16 | (uint64_t)(ly > 16000) << 17 | (uint64_t)(lx > 16000) << 18 | (uint64_t)(ly < -16000) << 19 |
+           (uint64_t)(rx < -16000) << 20 | (uint64_t)(ry > 16000) << 21 | (uint64_t)(rx > 16000) << 22 | (uint64_t)(ry < -16000) << 23;
+}
+// Players 2-4 (`s`: the zeroed state, sampling number set): not connected until their controller has joined.
+static void fill_other(uint8_t *s, OtherPlayer *o) {
+    extern uint64_t renderer_present_count(void);
+    if (!o->connected) return;
+    *(uint32_t *)(s + 32) = 1;  // IsConnected
+    uint64_t held = o->buttons;
+    atomic_fetch_and(&o->unseen, ~held);
+    uint64_t t = atomic_exchange(&o->tapped, 0), f = renderer_present_count();
+    if (t) o->tap |= t, o->tap_frame = f;
+    else if (f > o->tap_frame) o->tap = 0;
+    if (menu_input_captured()) return;
+    int32_t lx = clamp_axis(o->lx), ly = clamp_axis(o->ly), rx = clamp_axis(o->rx), ry = clamp_axis(o->ry);
+    kirby_dpad_walk(held, &lx, &ly);
+    *(uint64_t *)(s + 8) = held | o->tap | stick_bits(lx, ly, rx, ry);
+    *(int32_t *)(s + 16) = lx;
+    *(int32_t *)(s + 20) = ly;
+    *(int32_t *)(s + 24) = rx;
+    *(int32_t *)(s + 28) = ry;
+}
+
 // NpadFullKeyState / NpadHandheldState / NpadJoy*State share this layout (0x28 bytes):
 // {int64 sampling, u64 buttons, AnalogStick L {x,y}, AnalogStick R {x,y}, u32 attributes}
 static void fill_state(Cpu *c) {
@@ -848,8 +987,10 @@ static void fill_state(Cpu *c) {
     *(int64_t *)s = ++sampling;
     static int nlog;
     if (nlog < 6 && (sampling % 600) == 1) { nlog++; LOG("[input] GetNpadState id %#x lr %llx\n", id, c->x[30]); }
-    if (id != 0) return;  // docked: only player 1 (FullKey); Handheld stays disconnected
-    extern bool game_is_kirby(void);
+    if (id != 0) {  // docked: FullKey controllers only; Handheld stays disconnected
+        if (id < NPLAYERS) fill_other(s, &others[id]);
+        return;
+    }
     if (!game_is_kirby()) {  // (Zelda features, at Zelda addresses)
     extern void warp_game_tick(Cpu *c);
     warp_game_tick(c);  // game main thread, once per frame: apply a queued warp
@@ -909,14 +1050,7 @@ static void fill_state(Cpu *c) {
     int32_t lx = clamp_axis((menu ? 0 : key_lx + pad_lx + tlx) + script_lx), ly = clamp_axis((menu ? 0 : key_ly + pad_ly + tly) + script_ly);
     int32_t rx = clamp_axis((menu ? 0 : key_rx + pad_rx) + script_rx), ry = clamp_axis((menu ? 0 : key_ry + pad_ry) + script_ry);
     if (game_is_kirby()) {  // (the d-pad items, mirror mode, door jumps, companions: Zelda's)
-        // Kirby walks with the stick only: the d-pad (arrow keys) drives it too while the stick rests, and stays the
-        // d-pad for the menus
-        if (!menu && (int64_t)lx * lx + (int64_t)ly * ly < 8000ll * 8000) {
-            uint64_t d = key_buttons | pad_buttons | script_buttons;
-            int dx = (int)((d >> BTN_RIGHT) & 1) - (int)((d >> BTN_LEFT) & 1), dy = (int)((d >> BTN_UP) & 1) - (int)((d >> BTN_DOWN) & 1);
-            int32_t m = dx && dy ? 23170 : 32767;  // diagonals: same speed (32767 / sqrt 2)
-            if (dx || dy) lx = dx * m, ly = dy * m;
-        }
+        if (!menu) kirby_dpad_walk(key_buttons | pad_buttons | script_buttons, &lx, &ly);
         goto stick_bits;
     }
     if (!menu) {  // d-pad items (setting): the Items page assigns, play uses (runtime/hle/dpad_items.c; before mirroring:
@@ -951,15 +1085,7 @@ static void fill_state(Cpu *c) {
         }
     }
 stick_bits:
-    // stick directions also appear as buttons (bits 16-23)
-    if (lx < -16000) b |= 1ull << 16;
-    if (ly > 16000) b |= 1ull << 17;
-    if (lx > 16000) b |= 1ull << 18;
-    if (ly < -16000) b |= 1ull << 19;
-    if (rx < -16000) b |= 1ull << 20;
-    if (ry > 16000) b |= 1ull << 21;
-    if (rx > 16000) b |= 1ull << 22;
-    if (ry < -16000) b |= 1ull << 23;
+    b |= stick_bits(lx, ly, rx, ry);
     if (game_is_kirby()) goto write;
     {   // the pause menu's companion slot (runtime/hle/pets.c) takes the d-pad / sticks / A while the cursor is on it
         extern uint64_t pets_menu_input(uint64_t b, int32_t st[4]);
@@ -990,22 +1116,23 @@ HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj", hid_state_left)
 HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj", hid_state_handheld) { fill_state(c); }
 HLE_FUNC("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj", hid_state_right) { fill_state(c); }
 
-// FullKey for player 1 only (we report docked mode, where Handheld is unavailable)
+// FullKey for player 1, and for players 2-4 once their controller has joined (docked mode: Handheld is unavailable)
 HLE_FUNC("_ZN2nn3hid15GetNpadStyleSetERKj", hid_style_set) {
     uint32_t id = *(uint32_t *)(uintptr_t)c->x[0];
     static int nlog;
     if (nlog++ < 4) LOG("[input] GetNpadStyleSet id %#x\n", id);
-    c->x[0] = id == 0 ? 1 : 0;  // docked: no handheld controller
+    c->x[0] = id == 0 || (id < NPLAYERS && others[id].connected) ? 1 : 0;
 }
 
 // BindNpadStyleSetUpdateEvent(id, SystemEventType*, clear mode): signaled once so the game sees a
-// controller connected.
-#include "../kernel.h"
+// controller connected, and again when players 2-4 come and go (style_changed).
 HLE_FUNC("_ZN2nn3hid27BindNpadStyleSetUpdateEventERKjPNS_2os15SystemEventTypeENS3_14EventClearModeE", hid_bind_style_event) {
     uint32_t w, r;
     KEvent *ev = kernel_create_event_pair(&w, &r);
     pthread_mutex_lock(&g_klock);
     kernel_signal(ev);
+    uint32_t id = *(uint32_t *)(uintptr_t)c->x[0];
+    if (id < NPLAYERS) style_event[id] = ev;
     pthread_mutex_unlock(&g_klock);
     uint64_t clear_mode = c->x[2];
     c->x[0] = c->x[1];
