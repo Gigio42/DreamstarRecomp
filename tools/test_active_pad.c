@@ -22,6 +22,9 @@ static uint64_t input_buttons_now(void);
 #include <assert.h>
 
 bool menu_is_open(void) { return false; }
+bool game_is_kirby(void) { return false; }  // Zelda's one controller (Kirby's players 2-4: test_local_multiplayer.c)
+pthread_mutex_t g_klock = PTHREAD_MUTEX_INITIALIZER;
+void kernel_signal(KObject *o) { (void)o; }
 Settings g_settings;
 KEvent *kernel_create_event_pair(uint32_t *w, uint32_t *r) { abort(); }
 KSharedMem *kernel_create_shared_memory(uint64_t size, void (*on_map)(KSharedMem *), uint32_t *handle) { abort(); }
